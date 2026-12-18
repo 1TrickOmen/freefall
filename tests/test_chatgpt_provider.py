@@ -38,6 +38,21 @@ posix_only = pytest.mark.skipif(sys.platform == "win32", reason="the Codex stub 
 
 
 @pytest.fixture(autouse=True)
+def _clean_windows_tmp_acl(tmp_path):
+    """%TEMP% on Windows can carry extra inherited ACEs (sandbox groups, other
+    accounts). Give each test's tmp_path a clean protected DACL so the Windows
+    trust tests reflect real install folders, not the test machine's Temp."""
+    if sys.platform == "win32":
+        sid = chatgpt._win32_current_user_sid(chatgpt._win32_api())
+        if sid:
+            subprocess.run(
+                ["icacls", str(tmp_path), "/inheritance:r", "/grant:r",
+                 f"*{sid}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"],
+                capture_output=True,
+            )
+
+
+@pytest.fixture(autouse=True)
 def _ignore_real_codex_install(monkeypatch):
     """Tests pass a fake home. Keep the real system install folders (such as
     /opt/homebrew/bin) out of the search, or a machine that has Codex
@@ -148,18 +163,26 @@ win32_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows owner/D
 
 
 @win32_only
-def test_win32_safe_owner_refuses_everyone_writable(tmp_path):
+@pytest.mark.parametrize(
+    "grant,remove",
+    [
+        ("Everyone:(F)", "Everyone"),  # S-1-1-0
+        ("*S-1-5-32-545:(M)", "*S-1-5-32-545"),  # BUILTIN\Users (545; 546 is Guests)
+        ("*S-1-5-4:(M)", "*S-1-5-4"),  # INTERACTIVE: any other SID at all (allow-list)
+    ],
+)
+def test_win32_safe_owner_refuses_untrusted_write(tmp_path, grant, remove):
     exe = make_exe(tmp_path / "bin/codex.exe")
     assert chatgpt.ownership_issue() is None
     assert chatgpt._safe_owner(tmp_path / "bin")
     assert chatgpt.trusted_executable(exe) == str(exe)
-    subprocess.run(["icacls", str(tmp_path / "bin"), "/grant", "Everyone:(F)"], check=True, capture_output=True)
+    subprocess.run(["icacls", str(tmp_path / "bin"), "/grant", grant], check=True, capture_output=True)
     try:
         assert not chatgpt._safe_owner(tmp_path / "bin")
         assert chatgpt.trusted_executable(exe) is None
         assert chatgpt.find_codex(None, env={"PATH": str(tmp_path / "bin")}, home=tmp_path / "nobody") is None
     finally:
-        subprocess.run(["icacls", str(tmp_path / "bin"), "/remove:g", "Everyone"], capture_output=True)
+        subprocess.run(["icacls", str(tmp_path / "bin"), "/remove:g", remove], capture_output=True)
     assert chatgpt._safe_owner(tmp_path / "bin")
 
 
@@ -168,6 +191,15 @@ def test_win32_find_codex_finds_exe_in_home(tmp_path):
     home = tmp_path / "home"
     exe = make_exe(home / ".local" / "bin" / "codex.exe")
     assert chatgpt.find_codex(None, env={"PATH": ""}, home=home) == str(exe)
+
+
+@win32_only
+def test_win32_find_codex_ignores_extensionless_shim(tmp_path):
+    """npm's extensionless `codex` is a shell script Windows cannot run."""
+    home = tmp_path / "home"
+    shim = make_exe(home / ".local" / "bin" / "codex")
+    assert chatgpt.trusted_executable(shim) is None
+    assert chatgpt.find_codex(None, env={"PATH": ""}, home=home) is None
 
 
 @posix_only

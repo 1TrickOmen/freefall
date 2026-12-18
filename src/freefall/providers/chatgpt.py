@@ -188,14 +188,24 @@ def _candidate_dirs(home: Path) -> list[str]:
         local = os.environ.get("LOCALAPPDATA")
         base = Path(local) if local else home / "AppData" / "Local"
         dirs.insert(0, str(base / "Programs" / "OpenAI" / "Codex" / "bin"))
+        # npm installs the runnable binary inside its package; the shims
+        # beside it (%APPDATA%\npm\codex.cmd) are not run (see _binary_names).
+        roaming = os.environ.get("APPDATA") or str(home / "AppData" / "Roaming")
+        npm_native = Path(roaming) / "npm" / "node_modules" / "@openai" / "codex" / "node_modules"
+        dirs[1:1] = sorted(glob(str(npm_native / "@openai" / "codex-win32-*" / "vendor" / "*" / "bin")), reverse=True)
+        # The Microsoft Store app.
+        program_files = os.environ.get("PROGRAMFILES") or r"C:\Program Files"
+        dirs[1:1] = sorted(glob(str(Path(program_files) / "WindowsApps" / "OpenAI.Codex_*" / "app" / "resources")), reverse=True)
     dirs += sorted(glob(str(home / ".nvm/versions/node/*/bin")), reverse=True)
     return dirs
 
 
 def _binary_names(name: str = "codex") -> list[str]:
-    """File names to try for a CLI called `name` in one folder."""
+    """File names to try for a CLI called `name` in one folder. On Windows
+    only the `.exe`: the extensionless npm shim is a shell script Windows
+    cannot run, and the `.cmd` shim needs node on the trimmed child PATH."""
     if sys.platform == "win32" and not name.lower().endswith(".exe"):
-        return [f"{name}.exe", name]
+        return [f"{name}.exe"]
     return [name]
 
 
@@ -213,14 +223,34 @@ def _win32_ownership_supported() -> bool:
     return True
 
 
-# Windows trust, the native form of the POSIX check: owned by SYSTEM, the
-# Administrators group or this user, and the DACL grants no write access to
-# Everyone, Authenticated Users or Users. A deny ACE that happens to cancel
-# an allow ACE still counts as writable here (fail closed). stdlib ctypes
-# only, like cli.py's IsUserAnAdmin.
-_WIN32_TRUSTED_OWNERS = {"S-1-5-18", "S-1-5-32-544"}  # SYSTEM, Administrators
-_WIN32_UNTRUSTED_SIDS = {"S-1-1-0", "S-1-5-11", "S-1-5-32-546"}  # Everyone, Authenticated Users, Users
-_WIN32_WRITE_MASK = 0x10000000 | 0x40000000 | 0x00040000 | 0x00080000 | 0x00010000 | 0x0002 | 0x0010 | 0x0100 | 0x0040
+# Windows trust, the native form of the POSIX rule ("nobody but root, admin
+# or this user can write"): an allow-list. The owner must be SYSTEM, the
+# Administrators group, TrustedInstaller or this user, and no allow ACE that
+# applies to the object may grant a write bit to any other SID (OWNER RIGHTS
+# counts as the verified owner). Allow/deny ACE shapes we do not parse fail
+# closed. stdlib ctypes only, like cli.py's IsUserAnAdmin.
+_WIN32_TRUSTED_OWNERS = {
+    "S-1-5-18",  # SYSTEM
+    "S-1-5-32-544",  # Administrators
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",  # TrustedInstaller
+}
+_WIN32_WRITE_MASK = (
+    0x0002  # FILE_WRITE_DATA / FILE_ADD_FILE
+    | 0x0004  # FILE_APPEND_DATA
+    | 0x0010  # FILE_WRITE_EA / FILE_ADD_SUBDIRECTORY
+    | 0x0040  # FILE_DELETE_CHILD
+    | 0x0100  # FILE_WRITE_ATTRIBUTES
+    | 0x00010000  # DELETE
+    | 0x00040000  # WRITE_DAC
+    | 0x00080000  # WRITE_OWNER
+    | 0x10000000  # GENERIC_ALL
+    | 0x40000000  # GENERIC_WRITE
+)
+_WIN32_READ_EXEC_MASK = 0x0001 | 0x0020 | 0x10000000 | 0x20000000 | 0x80000000
+# ACE type -> offset of its SID (header + mask + any GUIDs before the SID).
+_WIN32_ALLOW_ACE_SID_OFF = {0: 8, 5: 40, 9: 24, 11: 56}  # allowed, object, callback, callback-object
+_WIN32_DENY_ACE_SID_OFF = {1: 8, 6: 40, 10: 24, 12: 56}
+_WIN32_SKIP_ACE_TYPES = {2, 3, 13, 14, 15}  # audit/alarm/mandatory-label/scoped-policy: grant nothing
 _win32_state: dict[str, Any] = {}
 
 
@@ -250,6 +280,10 @@ def _win32_api() -> dict[str, Any]:
             ctypes.POINTER(ctypes.c_void_p),
         ]
         advapi32.GetNamedSecurityInfoW.restype = wt.DWORD
+        advapi32.GetAclInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.DWORD, wt.DWORD]
+        advapi32.GetAclInformation.restype = wt.BOOL
+        advapi32.GetAce.argtypes = [ctypes.c_void_p, wt.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+        advapi32.GetAce.restype = wt.BOOL
         _win32_state.update(advapi32=advapi32, kernel32=kernel32, wt=wt, me=None, me_done=False)
     return _win32_state
 
@@ -297,7 +331,7 @@ def _safe_owner_win32(path: Path) -> bool:
         import ctypes
 
         state = _win32_api()
-        advapi32 = state["advapi32"]
+        advapi32, wt = state["advapi32"], state["wt"]
         owner, dacl, sec = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
         # SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
         if advapi32.GetNamedSecurityInfoW(str(path), 1, 0x00000001 | 0x00000004, ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(sec)) != 0:
@@ -306,23 +340,39 @@ def _safe_owner_win32(path: Path) -> bool:
             if not owner.value or not dacl.value:  # no owner, or a NULL DACL (everyone may do anything)
                 return False
             me = _win32_current_user_sid(state)
-            if _win32_sid_string(state, owner.value) not in _WIN32_TRUSTED_OWNERS | ({me} if me else set()):
+            trusted_owners = _WIN32_TRUSTED_OWNERS | ({me} if me else set())
+            if _win32_sid_string(state, owner.value) not in trusted_owners:
                 return False
-            base, count = dacl.value, ctypes.c_uint16.from_address(dacl.value + 4).value
-            off = 8  # past the ACL header (revision, sbz, size, count, sbz)
-            for _ in range(count):
-                ace_type = ctypes.c_ubyte.from_address(base + off).value
-                ace_size = ctypes.c_uint16.from_address(base + off + 2).value
-                if ace_size == 0:
+
+            class _AclSizeInfo(ctypes.Structure):
+                _fields_ = [("AceCount", wt.DWORD), ("AclBytesInUse", wt.DWORD), ("AclBytesFree", wt.DWORD)]
+
+            info = _AclSizeInfo()
+            if not advapi32.GetAclInformation(dacl, ctypes.byref(info), ctypes.sizeof(info), 2):  # AclSizeInformation
+                return False
+            trusted_aces = trusted_owners | {"S-1-3-4"}  # OWNER RIGHTS: only the owner verified above
+            for i in range(info.AceCount):
+                ace_ptr = ctypes.c_void_p()
+                if not advapi32.GetAce(dacl, i, ctypes.byref(ace_ptr)) or not ace_ptr.value:
                     return False
-                # ACCESS_ALLOWED_ACE: header + mask, then the SID. The object
-                # form adds two GUIDs before the SID.
-                sid_off = {0: 8, 5: 40}.get(ace_type)
-                if sid_off is not None and ace_size > sid_off:
-                    mask = ctypes.c_uint32.from_address(base + off + 4).value
-                    if mask & _WIN32_WRITE_MASK and _win32_sid_string(state, base + off + sid_off) in _WIN32_UNTRUSTED_SIDS:
-                        return False
-                off += ace_size
+                ace_type = ctypes.c_ubyte.from_address(ace_ptr.value).value
+                ace_flags = ctypes.c_ubyte.from_address(ace_ptr.value + 1).value
+                ace_size = ctypes.c_uint16.from_address(ace_ptr.value + 2).value
+                if ace_flags & 0x08:  # INHERIT_ONLY_ACE: does not apply to this object
+                    continue
+                if ace_type in _WIN32_SKIP_ACE_TYPES:
+                    continue
+                sid_off = _WIN32_ALLOW_ACE_SID_OFF.get(ace_type, _WIN32_DENY_ACE_SID_OFF.get(ace_type))
+                if sid_off is None or ace_size <= sid_off:
+                    return False  # fail closed on an allow/deny ACE shape we do not parse
+                mask = ctypes.c_uint32.from_address(ace_ptr.value + 4).value
+                ace_sid = _win32_sid_string(state, ace_ptr.value + sid_off)
+                if ace_sid is None:
+                    return False
+                if ace_type in _WIN32_ALLOW_ACE_SID_OFF and (mask & _WIN32_WRITE_MASK) and ace_sid not in trusted_aces:
+                    return False
+                if ace_type in _WIN32_DENY_ACE_SID_OFF and me and ace_sid == me and (mask & _WIN32_READ_EXEC_MASK):
+                    return False
             return True
         finally:
             if sec.value:
@@ -369,6 +419,21 @@ def trusted_executable(path: str | Path) -> str | None:
         return None
     if not real.is_file() or not os.access(real, os.X_OK):
         return None
+    if sys.platform == "win32":
+        # Only a real executable. The .cmd/.ps1 shims need node and a shell
+        # the trimmed child environment does not provide, and an
+        # extensionless file is a shell script unless it is a PE image.
+        if real.suffix.lower() == ".exe":
+            pass
+        elif real.suffix == "":
+            try:
+                with real.open("rb") as f:
+                    if f.read(2) != b"MZ":
+                        return None
+            except OSError:
+                return None
+        else:
+            return None
     if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
         return str(p)
     return None
@@ -428,6 +493,13 @@ _ENV_KEEP = {
     "TEMP",
     "TMP",  # Windows: Codex's sqlite state uses these for its temp files
     "SYSTEMROOT",  # Windows: Codex's network stack loads system TLS from here
+    "APPDATA",
+    "LOCALAPPDATA",
+    "COMSPEC",
+    "PATHEXT",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
     "LANG",
     "TERM",
     "CODEX_HOME",
@@ -461,6 +533,14 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
         *_candidate_dirs(home or Path.home()),
         *_SYSTEM_PATH,
     ]
+    if win32:
+        # System32 (cmd.exe and other system helpers a child may spawn) and
+        # node's folder, if present. The loop below keeps only folders that
+        # pass the same owner check as the binary itself.
+        folders.append(str(Path(env.get("SYSTEMROOT") or env.get("SystemRoot") or r"C:\Windows") / "System32"))
+        for var in ("PROGRAMFILES", "ProgramFiles(x86)"):
+            if pf := env.get(var):
+                folders.append(str(Path(pf) / "nodejs"))
     path: list[str] = []
     for f in folders:
         if f not in path and os.path.isdir(f) and _safe_owner(Path(f)):

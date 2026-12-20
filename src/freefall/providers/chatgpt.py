@@ -420,12 +420,12 @@ def trusted_executable(path: str | Path) -> str | None:
     if not real.is_file() or not os.access(real, os.X_OK):
         return None
     if sys.platform == "win32":
-        # Discovery tries only .exe (see _binary_names), so a .cmd/.bat
-        # reaches here only when explicitly configured; it then runs via
-        # COMSPEC with System32 and node's folder on the child PATH
-        # (child_env). An extensionless file must be a PE image, not the
-        # shell script npm drops beside its shims.
-        if real.suffix.lower() in (".exe", ".cmd", ".bat"):
+        # Only a real executable. A .cmd/.bat/.ps1 shim is refused even when
+        # explicitly configured: it needs node and a shell the trimmed child
+        # environment does not provide, and discovery finds the native .exe
+        # instead (see _binary_names). An extensionless file must be a PE
+        # image, not the shell script npm drops beside its shims.
+        if real.suffix.lower() == ".exe":
             pass
         elif real.suffix == "":
             try:

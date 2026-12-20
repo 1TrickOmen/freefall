@@ -221,9 +221,19 @@ def test_win32_accounts_find_other_clis(tmp_path, cli_id, binary):
 
 @win32_only
 def test_win32_stub_round_trip(tmp_path):
-    """A .cmd stub runs the full handshake on Windows with no local Codex install:
-    discovery is .exe-only, but an explicitly configured .cmd is trusted and
-    launches via COMSPEC, checking the win32 child environment end to end."""
+    """A native .exe stub runs the full handshake on Windows with no local Codex
+    install, through the discovered-.exe route: find_codex picks codex.exe from
+    PATH, and the provider then launches it (features/mcp list, initialize,
+    account/read, locked-down thread/turn) under the win32 child environment."""
+    csc = next(
+        (c for c in (
+            Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe",
+            Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET" / "Framework" / "v4.0.30319" / "csc.exe",
+        ) if c.is_file()),
+        None,
+    )
+    if csc is None:
+        pytest.skip("no .NET Framework C# compiler to build the native stub")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     settings = tmp_path / "stub-settings.json"
@@ -236,11 +246,29 @@ def test_win32_stub_round_trip(tmp_path):
         f"runpy.run_path({str(STUB)!r}, run_name='__main__')\n",
         encoding="utf-8",
     )
-    cmd = bin_dir / "codex.cmd"
-    cmd.write_bytes(f'@echo off\r\n"{sys.executable}" "%~dp0codex_wrapper.py" %*\r\n'.encode())
-    cfg = Config(provider="chatgpt:", codex_bin=str(cmd), data_dir=str(tmp_path / "data"))
+    exe = bin_dir / "codex.exe"
+    source = bin_dir / "codex_stub.cs"
+    source.write_text(
+        "using System;\n"
+        "using System.Diagnostics;\n"
+        "class Stub {\n"
+        "  static int Main(string[] args) {\n"
+        f"    var python = {json.dumps(sys.executable)};\n"
+        f"    var script = {json.dumps(str(wrapper))};\n"
+        '    var psi = new ProcessStartInfo(python);\n'
+        '    psi.Arguments = "\\"" + script + "\\"";\n'
+        '    foreach (var a in args) psi.Arguments += " \\"" + a.Replace("\\"", "\\\\\\"") + "\\"";\n'
+        "    psi.UseShellExecute = false;\n"
+        "    using (var p = Process.Start(psi)) { p.WaitForExit(); return p.ExitCode; }\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    subprocess.run([str(csc), "/nologo", f"/out:{exe}", str(source)], check=True, capture_output=True, text=True)
+    assert chatgpt.find_codex(None, env={"PATH": str(bin_dir)}, home=tmp_path / "nobody") == str(exe)
+    cfg = Config(provider="chatgpt:", codex_bin=str(exe), data_dir=str(tmp_path / "data"))
     p = get_provider("chatgpt:", cfg)
-    assert p.codex_bin == str(cmd)
+    assert p.codex_bin == str(exe)
     assert collect(p) == 'press cmd+t\ndone "opened a new Safari tab"\n'
     assert (p.timing.input_tokens, p.timing.output_tokens) == (1200, 30)
     entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []

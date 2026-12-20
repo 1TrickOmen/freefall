@@ -21,6 +21,7 @@ from PIL import Image
 from websockets.asyncio.client import unix_connect
 from websockets.asyncio.server import unix_serve
 
+from freefall import accounts
 from freefall.cli import _key_vendor, chatgpt_plan_check
 from freefall.config import Config
 from freefall.providers import chatgpt, get_provider
@@ -166,7 +167,7 @@ win32_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows owner/D
 @pytest.mark.parametrize(
     "grant,remove",
     [
-        ("Everyone:(F)", "Everyone"),  # S-1-1-0
+        ("*S-1-1-0:(F)", "*S-1-1-0"),  # Everyone
         ("*S-1-5-32-545:(M)", "*S-1-5-32-545"),  # BUILTIN\Users (545; 546 is Guests)
         ("*S-1-5-4:(M)", "*S-1-5-4"),  # INTERACTIVE: any other SID at all (allow-list)
     ],
@@ -200,6 +201,57 @@ def test_win32_find_codex_ignores_extensionless_shim(tmp_path):
     shim = make_exe(home / ".local" / "bin" / "codex")
     assert chatgpt.trusted_executable(shim) is None
     assert chatgpt.find_codex(None, env={"PATH": ""}, home=home) is None
+
+
+@win32_only
+def test_win32_current_user_sid():
+    sid = chatgpt._win32_current_user_sid(chatgpt._win32_api())
+    assert sid is not None and sid.startswith("S-1-5-21-") and len(sid.split("-")) == 8
+
+
+@win32_only
+@pytest.mark.parametrize("cli_id,binary", [("claude", "claude.exe"), ("antigravity", "agy.exe")])
+def test_win32_accounts_find_other_clis(tmp_path, cli_id, binary):
+    """The other account helpers find their `.exe` the same way codex does."""
+    home = tmp_path / "home"
+    exe = make_exe(home / ".local" / "bin" / binary)
+    cli = next(c for c in accounts.CLIS if c.id == cli_id)
+    assert accounts.find(cli, env={"PATH": ""}, home=home) == str(exe)
+
+
+@win32_only
+def test_win32_stub_round_trip(tmp_path):
+    """A .cmd stub runs the full handshake on Windows with no local Codex install:
+    discovery is .exe-only, but an explicitly configured .cmd is trusted and
+    launches via COMSPEC, checking the win32 child environment end to end."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    settings = tmp_path / "stub-settings.json"
+    log = tmp_path / "codex.jsonl"
+    settings.write_text(json.dumps({"CODEX_STUB_LOG": str(log), "CODEX_STUB_MODE": "lines"}), encoding="utf-8")
+    wrapper = bin_dir / "codex_wrapper.py"
+    wrapper.write_text(
+        "import json, os, runpy\n"
+        f"os.environ.update(json.load(open({str(settings)!r}, encoding='utf-8')))\n"
+        f"runpy.run_path({str(STUB)!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    cmd = bin_dir / "codex.cmd"
+    cmd.write_bytes(f'@echo off\r\n"{sys.executable}" "%~dp0codex_wrapper.py" %*\r\n'.encode())
+    cfg = Config(provider="chatgpt:", codex_bin=str(cmd), data_dir=str(tmp_path / "data"))
+    p = get_provider("chatgpt:", cfg)
+    assert p.codex_bin == str(cmd)
+    assert collect(p) == 'press cmd+t\ndone "opened a new Safari tab"\n'
+    assert (p.timing.input_tokens, p.timing.output_tokens) == (1200, 30)
+    entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+    argvs = [e["argv"] for e in entries if "argv" in e]
+    assert ["features", "list"] in argvs and any(a[-3:] == ["mcp", "list", "--json"] for a in argvs)
+    sent = [e["in"] for e in entries if "in" in e]
+    methods = [m.get("method") for m in sent]
+    assert methods[:5] == ["initialize", "initialized", "account/read", "mcpServerStatus/list", "mcpServerStatus/list"]
+    start = sent[methods.index("thread/start")]["params"]
+    assert Path(start["cwd"]) == tmp_path / "data" / "chatgpt-workdir"
+    assert not list(Path(start["cwd"]).iterdir())
 
 
 @posix_only

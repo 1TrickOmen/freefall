@@ -420,10 +420,12 @@ def trusted_executable(path: str | Path) -> str | None:
     if not real.is_file() or not os.access(real, os.X_OK):
         return None
     if sys.platform == "win32":
-        # Only a real executable. The .cmd/.ps1 shims need node and a shell
-        # the trimmed child environment does not provide, and an
-        # extensionless file is a shell script unless it is a PE image.
-        if real.suffix.lower() == ".exe":
+        # Discovery tries only .exe (see _binary_names), so a .cmd/.bat
+        # reaches here only when explicitly configured; it then runs via
+        # COMSPEC with System32 and node's folder on the child PATH
+        # (child_env). An extensionless file must be a PE image, not the
+        # shell script npm drops beside its shims.
+        if real.suffix.lower() in (".exe", ".cmd", ".bat"):
             pass
         elif real.suffix == "":
             try:
@@ -489,17 +491,6 @@ _ENV_KEEP = {
     "LOGNAME",
     "SHELL",
     "TMPDIR",
-    "USERPROFILE",  # Windows: Codex resolves its home folder from USERPROFILE
-    "TEMP",
-    "TMP",  # Windows: Codex's sqlite state uses these for its temp files
-    "SYSTEMROOT",  # Windows: Codex's network stack loads system TLS from here
-    "APPDATA",
-    "LOCALAPPDATA",
-    "COMSPEC",
-    "PATHEXT",
-    "PROGRAMFILES",
-    "PROGRAMFILES(X86)",
-    "COMMONPROGRAMFILES",
     "LANG",
     "TERM",
     "CODEX_HOME",
@@ -515,7 +506,25 @@ _ENV_KEEP = {
     "all_proxy",
     "__CF_USER_TEXT_ENCODING",
 }
-_ENV_KEEP_UPPER = {name.upper() for name in _ENV_KEEP}
+# Windows-only additions, kept out of _ENV_KEEP so other platforms' child
+# environments stay exactly as trimmed as before: Codex resolves its home
+# from USERPROFILE, its sqlite state uses TEMP/TMP, and its network stack
+# loads system TLS from SYSTEMROOT. COMSPEC/PATHEXT let an explicitly
+# configured .cmd shim run; the Program Files vars locate node's folder.
+_WIN32_ENV_KEEP = {
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "COMSPEC",
+    "PATHEXT",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+}
+_ENV_KEEP_UPPER = {name.upper() for name in _ENV_KEEP | _WIN32_ENV_KEEP}
 
 
 def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
@@ -526,7 +535,8 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     # Windows environment names are case-insensitive and usually stored
     # upper-case (SYSTEMROOT), so match the keep-list without case there.
     win32 = sys.platform == "win32"
-    out = {k: v for k, v in env.items() if k in _ENV_KEEP or (win32 and k.upper() in _ENV_KEEP_UPPER) or k.startswith("LC_")}
+    keep = _ENV_KEEP | _WIN32_ENV_KEEP if win32 else _ENV_KEEP
+    out = {k: v for k, v in env.items() if k in keep or (win32 and k.upper() in _ENV_KEEP_UPPER) or k.startswith("LC_")}
     folders = [
         os.path.dirname(codex),
         os.path.dirname(os.path.realpath(codex)),

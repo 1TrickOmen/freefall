@@ -163,6 +163,37 @@ def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
 win32_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows owner/DACL trust check")
 
 
+def _set_conditional_dacl(path: Path, rights: str) -> None:
+    """Replace `path`'s DACL with a clean one plus a conditional (callback,
+    type 9) ACE granting `rights` (SDDL FR/FW) to BUILTIN\\Users. The
+    condition always holds; only its placement after the SID matters here."""
+    import ctypes
+    import ctypes.wintypes as wt
+
+    me = chatgpt._win32_current_user_sid(chatgpt._win32_api())
+    assert me
+    advapi32 = ctypes.windll.advapi32
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wt.LPCWSTR, wt.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wt.ULONG)]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wt.BOOL
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wt.BOOL), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wt.BOOL)]
+    advapi32.GetSecurityDescriptorDacl.restype = wt.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wt.LPCWSTR, ctypes.c_int, wt.DWORD, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    advapi32.SetNamedSecurityInfoW.restype = wt.DWORD
+    sddl = f"O:{me}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{me})(XA;;{rights};;;S-1-5-32-545;(1 == 1))"
+    sd = ctypes.c_void_p()
+    assert advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None), ctypes.get_last_error()
+    try:
+        present, dacl, defaulted = wt.BOOL(0), ctypes.c_void_p(), wt.BOOL(0)
+        assert advapi32.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)), ctypes.get_last_error()
+        rc = advapi32.SetNamedSecurityInfoW(str(path), 1, 0x00000004, None, None, dacl, None)  # SE_FILE_OBJECT, DACL only
+        assert rc == 0, f"SetNamedSecurityInfoW rc={rc} err={ctypes.get_last_error()}"
+    finally:
+        ctypes.windll.kernel32.LocalFree(sd)
+
+
 @win32_only
 @pytest.mark.parametrize(
     "grant,remove",
@@ -201,6 +232,25 @@ def test_win32_find_codex_ignores_extensionless_shim(tmp_path):
     shim = make_exe(home / ".local" / "bin" / "codex")
     assert chatgpt.trusted_executable(shim) is None
     assert chatgpt.find_codex(None, env={"PATH": ""}, home=home) is None
+
+
+@win32_only
+def test_win32_conditional_read_ace_for_users_accepted(tmp_path):
+    """A conditional (type 9) read-only ACE for Users is not write access.
+    Its SID sits at offset 8, right after the mask; the condition follows it."""
+    exe = make_exe(tmp_path / "bin/codex.exe")
+    _set_conditional_dacl(tmp_path / "bin", "FR")
+    assert chatgpt._safe_owner(tmp_path / "bin")
+    assert chatgpt.trusted_executable(exe) == str(exe)
+
+
+@win32_only
+def test_win32_conditional_write_ace_for_users_refused(tmp_path):
+    """A conditional (type 9) write ACE for Users still refuses."""
+    exe = make_exe(tmp_path / "bin/codex.exe")
+    _set_conditional_dacl(tmp_path / "bin", "FW")
+    assert not chatgpt._safe_owner(tmp_path / "bin")
+    assert chatgpt.trusted_executable(exe) is None
 
 
 @win32_only

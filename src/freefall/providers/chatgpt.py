@@ -247,9 +247,13 @@ _WIN32_WRITE_MASK = (
     | 0x40000000  # GENERIC_WRITE
 )
 _WIN32_READ_EXEC_MASK = 0x0001 | 0x0020 | 0x10000000 | 0x20000000 | 0x80000000
-# ACE type -> offset of its SID (header + mask + any GUIDs before the SID).
-_WIN32_ALLOW_ACE_SID_OFF = {0: 8, 5: 40, 9: 24, 11: 56}  # allowed, object, callback, callback-object
-_WIN32_DENY_ACE_SID_OFF = {1: 8, 6: 40, 10: 24, 12: 56}
+# ACE type -> offset of its SID (header + mask, then the SID). Callback
+# (conditional) ACEs put their condition after the SID, so 9/10 are offset 8
+# like the plain forms. Object ACEs (5/6/11/12) place the SID after whichever
+# GUIDs their flags say are present, so their offset varies; files do not
+# normally carry them and they fail closed below instead of being parsed.
+_WIN32_ALLOW_ACE_SID_OFF = {0: 8, 9: 8}  # allowed, callback (conditional)
+_WIN32_DENY_ACE_SID_OFF = {1: 8, 10: 8}  # denied, callback (conditional)
 _WIN32_SKIP_ACE_TYPES = {2, 3, 13, 14, 15}  # audit/alarm/mandatory-label/scoped-policy: grant nothing
 _win32_state: dict[str, Any] = {}
 
